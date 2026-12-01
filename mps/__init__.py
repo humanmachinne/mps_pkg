@@ -19,7 +19,7 @@ from .core import (
     # canonical forms
     left_canonical, right_canonical, mixed_canonical, spread_the_norm,
     # compression
-    mps_compres, mpo_compres, svd_matrix_eps, svd_matrix_bond,
+    mps_compres, mpo_compres, svd_matrix_eps, svd_matrix_bond, eps_rank,
     # inner products / norms
     mps_mps, logZ,
     # arithmetic
@@ -33,7 +33,7 @@ from .core import (
     # index reordering
     stacked2seq, seq2stacked,
     # randomised compression
-    rand_Hadamard_prod,
+    rand_Hadamard_prod, rand_sketch_mps,
     # helpers
     Vfold, Hfold, change_type, tensor_conj, hc,
 )

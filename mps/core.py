@@ -69,10 +69,23 @@ def Hfold(T: Tensor) -> Tensor:
 # SVD truncation
 # ---------------------------------------------------------------------------
 
+def eps_rank(S: Tensor, eps: float) -> int:
+    """Smallest rank k with  ||S[k:]||_2 <= eps * ||S||_2  (at least 1).
+
+    For singular values S of a matrix T this is the smallest k with
+    ||T - T_k||_F <= eps * ||T||_F (Eckart-Young)."""
+    s2 = S.abs() ** 2
+    tail = torch.flip(torch.cumsum(torch.flip(s2, [0]), 0), [0])   # tail[k] = sum_{i>=k} s_i^2
+    if tail.numel() == 0 or tail[0] == 0:
+        return 1
+    return max(int((tail > (eps ** 2) * tail[0]).sum()), 1)
+
+
 def svd_matrix_eps(T: Tensor, eps: float):
-    """Truncated SVD keeping singular values with relative weight > eps."""
+    """Truncated SVD with relative Frobenius tolerance:
+    keeps the smallest rank k such that ||T - U S Vh||_F <= eps * ||T||_F."""
     U, S, Vh = torch.linalg.svd(T, full_matrices=False)
-    bond = (S / S.sum() > eps).sum()
+    bond = eps_rank(S, eps)
     return U[:, :bond], S[:bond], Vh[:bond]
 
 
@@ -235,9 +248,17 @@ def spread_the_norm(mps: MPS, log_norm: Tensor) -> MPS:
 # ---------------------------------------------------------------------------
 
 def mps_compres(mps: MPS, trunc_par, method: str = 'eps') -> MPS:
-    """Compress an MPS via right-canonical + left sweep with truncated SVD."""
+    """Compress an MPS via right-canonical + left sweep with truncated SVD (TT-SVD rounding).
+
+    method='eps' : trunc_par is the *relative* tolerance of the whole MPS,
+                   ||mps - result|| <= trunc_par * ||mps||  (Frobenius / L2 of the full vector).
+                   Each of the L-1 bonds is truncated with trunc_par / sqrt(L-1)
+                   (Oseledets, SISC 2011, Thm. 2.2; exact because the sweep is in canonical form).
+    method='bond': trunc_par is the maximal bond dimension.
+    """
     if method == 'eps':
-        trunc_func = svd_matrix_eps
+        eps_bond = trunc_par / max(len(mps) - 1, 1) ** 0.5
+        trunc_func = lambda T, _: svd_matrix_eps(T, eps_bond)  # noqa: E731
     elif method == 'bond':
         trunc_func = svd_matrix_bond
     else:
@@ -451,46 +472,47 @@ def int2mps(dims: list, num: int) -> MPS:
 # Toeplitz / shift MPO
 # ---------------------------------------------------------------------------
 
-def shift_mpo(dim: int, n) -> MPO:
-    """Construct the circulant-shift MPO for shift *n*."""
-    if n == 0:
-        return [torch.eye(2).reshape(1, 2, 2, 1) for _ in range(dim)]
+def shift_mpo(dim: int, n, periodic: bool = True, dtype=None) -> MPO:
+    """Shift MPO S_n on N = 2**dim sites (MSB-first binary index):
 
-    bits = 1 - int10tobase_torch(torch.abs(n) - 1, [2] * dim)[:, 0]
-    I = torch.eye(2)
-    J = torch.tensor([[0.0, 1.0], [0.0, 0.0]])
+        (S_n v)[j] = v[(j + n) mod N]                    periodic=True  (circulant, default)
+        (S_n v)[j] = v[j + n] if 0 <= j + n < N else 0   periodic=False (Toeplitz, zero fill)
 
-    R = torch.zeros((2, 1, 2, 2, 2))
-    R[0, 0, :, :, 1] = J
-    R[1, 0, :, :, 0] = J
-    R[1, 0, :, :, 1] = I
+    Bond 2: a binary adder of the constant n mod N, the carry runs from the last
+    (least significant) site to the first.  Core q, bit b_q of n mod N:
+        W[c_out, j, i, c_in] = 1  iff  j + b_q + c_in = i + 2 c_out.
+    The final carry is summed over (periodic: overflow wraps) or fixed so that no
+    overflow / underflow happens (non-periodic).  *n* may be an int or a 1-element tensor.
+    """
+    dtype = dtype or torch.get_default_dtype()
+    n = int(n)
+    N = 2 ** dim
+    m, t = n % N, n // N                      # n = m + N t,  0 <= m < N
+    cores: MPO = []
+    for q in range(dim):
+        b = (m >> (dim - 1 - q)) & 1
+        W = torch.zeros((2, 2, 2, 2), dtype=dtype)
+        for c_in in (0, 1):
+            for j in (0, 1):
+                s = j + b + c_in
+                W[s // 2, j, s % 2, c_in] = 1
+        cores.append(W)
+    if periodic:
+        cores[0] = cores[0].sum(0, keepdim=True)
+    else:
+        c = -t                                # i = j + m - N c_out must equal j + n
+        cores[0] = cores[0][c:c + 1] if c in (0, 1) else torch.zeros_like(cores[0][:1])
+    cores[-1] = cores[-1][..., :1]            # no carry into the least significant bit
+    return cores
 
-    W = torch.zeros((2, 2, 2, 2, 2))
-    W[0, 0, :, :, 0] = I
-    W[0, 0, :, :, 1] = J.T
-    W[0, 1, :, :, 1] = J
-    W[1, 0, :, :, 0] = J.T
-    W[1, 1, :, :, 0] = J
-    W[1, 1, :, :, 1] = I
 
-    V = torch.zeros((2, 2, 2, 2, 1))
-    V[0, 0, :, :, 0] = I
-    V[1, 0, :, :, 0] = J.T
-    V[1, 1, :, :, 0] = J
-
-    mpo = [R[bits[0]]]
-    for i in range(1, dim - 1):
-        mpo.append(W[bits[i]])
-    mpo.append(V[bits[-1]])
-
-    return mpo if n > 0 else mpo_T(mpo)
-
-
-def toeplitz_mpo(dim: int, coefs: dict) -> MPO:
-    """Build a Toeplitz MPO from a dict of {shift: coefficient}."""
+def toeplitz_mpo(dim: int, coefs: dict, periodic: bool = False) -> MPO:
+    """Build a Toeplitz MPO  sum_s c_s S_s  from a dict {shift s: coefficient c_s}.
+    periodic=False (default): zero boundary (banded Toeplitz matrix);
+    periodic=True: circulant matrix (periodic boundary)."""
     mpo = [torch.zeros((1, 2, 2, 1)) for _ in range(dim)]
     for shift, c in coefs.items():
-        mpo_cur = shift_mpo(dim, torch.tensor(shift).reshape(1))
+        mpo_cur = shift_mpo(dim, shift, periodic=periodic)
         mpo_cur[0] = mpo_cur[0] * c
         mpo = mpo_sum(mpo, mpo_cur)
         mpo = mps2mpo(mps_compres(mpo2mps(mpo), 1e-10))
@@ -598,68 +620,102 @@ def sampling_from_mps(mps: MPS, Nsamples: int) -> Tensor:
 # ---------------------------------------------------------------------------
 # Randomised compression (Hadamard product)
 # ---------------------------------------------------------------------------
+#
+# Randomize-then-orthogonalize (Al Daas, Ballard, Cazeaux, Hallman, Miedlar, Pasha,
+# Reid, Saibaba, SISC 2023) applied to the *implicit* product X = mps1 (.) mps2:
+# X has bond r1 r2, so forming and rounding it costs O(L d (r1 r2)^3).  With a target
+# bond chi we draw a Gaussian MPS R of bond ell = chi + p, contract right environments
+# <X_{i:}, R_{i:}> core by core (cost O(L d r^3 ell)), and sweep left to right with QR
+# (Z_i = M_{i-1} X_i, Q = qr(Z_i W_{i+1}), M_i = Q^H Z_i), never forming X.
+
+def rand_sketch_mps(phys_dims, bond: int, dtype=None, generator=None) -> MPS:
+    """Gaussian MPS with bond *bond*, cores scaled by 1/sqrt(d * r_left) (no compression)."""
+    dtype = dtype or torch.get_default_dtype()
+    L = len(phys_dims)
+    cores: MPS = []
+    for i, d in enumerate(phys_dims):
+        rl = 1 if i == 0 else bond
+        rr = 1 if i == L - 1 else bond
+        T = torch.randn(rl, int(d), rr, dtype=torch.float64, generator=generator) / (int(d) * rl) ** 0.5
+        cores.append(T.to(dtype))
+    return cores
+
 
 def envs_Hprod(mps1: MPS, mps2: MPS, mps_rand: MPS) -> Dict[int, Tensor]:
-    """Right environments for randomised Hadamard-product compression."""
+    """Right environments W[i] = <(mps1 (.) mps2)[i:], mps_rand[i:]>, i = L-1 .. 1,
+    as matrices of shape (r1_{i-1} * r2_{i-1}, ell_{i-1}); each is normalised (scale is
+    irrelevant for range finding).  Contracted core by core: O(d r^3 ell) per site."""
     W: Dict[int, Tensor] = {}
-    dim = len(mps1)
-    W[dim - 1] = torch.einsum(
-        'in,jn,kn->ijk',
-        mps1[dim - 1][:, :, 0],
-        mps2[dim - 1][:, :, 0],
-        mps_rand[dim - 1][:, :, 0],
-    )
-    sh = W[dim - 1].shape
-    W[dim - 1] = W[dim - 1].reshape(sh[0] * sh[1], sh[2])
-    for i in range(dim - 2, 0, -1):
-        U, S, Vh = torch.linalg.svd(W[i + 1], full_matrices=False)
-        U = U.reshape(mps1[i].shape[2], mps2[i].shape[2], U.shape[1])
-        WL = torch.einsum('inj,jks,onk->ions', mps1[i], U, mps2[i])
-        WR = torch.einsum('inj,sj->ins', mps_rand[i], Vh)
-        WL = WL.reshape(WL.shape[0] * WL.shape[1], WL.shape[2], WL.shape[3])
-        W[i] = torch.einsum('s,ins,jns->ij', S, WL, WR)
+    L = len(mps1)
+    Wi = torch.ones((1, 1, 1), dtype=mps1[0].dtype)
+    for i in range(L - 1, 0, -1):
+        T1 = torch.einsum('anx,xyf->anyf', mps1[i], Wi)               # (r1, d, r2', ell')
+        T2 = torch.einsum('cny,anyf->acnf', mps2[i], T1)              # (r1, r2, d, ell')
+        Wi = torch.einsum('acnf,enf->ace', T2, torch.conj(mps_rand[i]))
+        Wi = Wi / torch.linalg.norm(Wi)
+        W[i] = Wi.reshape(Wi.shape[0] * Wi.shape[1], Wi.shape[2])
     return W
 
 
 def compression_randomized(mps: MPS, envs: Dict[int, Tensor]) -> MPS:
-    """Randomised compression of an MPS using pre-computed environments."""
-    mps_new = [mps[0]]
+    """Randomised compression of an MPS, given right environments envs[i] of shape
+    (bond of mps to the left of site i, ell).  Left-orthogonal result with bond ell."""
+    out: MPS = []
+    T = mps[0]
     for i in range(len(mps) - 1):
-        Z = Vfold(mps_new[i])
-        Y = Z @ envs[i + 1]
-        Q, _ = torch.linalg.qr(Y)
-        M = Q.T @ Z
-        mps_new[i] = Q.reshape(Q.shape[0] // 2, 2, Q.shape[1])
-        Tnew = M @ Hfold(mps[i + 1])
-        sh = Tnew.shape
-        mps_new.append(Tnew.reshape(sh[0], 2, sh[1] // 2))
-    return mps_new
+        g, d = T.shape[0], T.shape[1]
+        Z = T.reshape(g * d, T.shape[2])
+        Q, _ = torch.linalg.qr(Z @ envs[i + 1])
+        out.append(Q.reshape(g, d, Q.shape[1]))
+        T = torch.einsum('gr,rnk->gnk', Q.mH @ Z, mps[i + 1])
+    out.append(T)
+    return out
 
 
 def compression_prod_randomized(
     mps1: MPS, mps2: MPS, envs: Dict[int, Tensor]
 ) -> MPS:
-    """Randomised compression of a Hadamard product mps1 ⊙ mps2."""
-    mps0 = torch.einsum('inj,kno->iknjo', mps1[0], mps2[0])
-    sh = mps0.shape
-    mps0 = mps0.reshape(sh[0] * sh[1], sh[2], sh[3] * sh[4])
-    mps_new = [mps0]
-    for i in range(len(mps1) - 1):
-        Z = Vfold(mps_new[i])
-        Y = Z @ envs[i + 1]
-        Q, _ = torch.linalg.qr(Y)
-        M = Q.T @ Z
-        mps_new[i] = Q.reshape(Q.shape[0] // 2, 2, Q.shape[1])
-        M = M.reshape(M.shape[0], mps1[i + 1].shape[0], mps2[i + 1].shape[0])
-        Tnew = torch.einsum('inj,gik,knl->gnjl', mps1[i + 1], M, mps2[i + 1])
-        sh = Tnew.shape
-        mps_new.append(Tnew.reshape(sh[0], sh[1], sh[2] * sh[3]))
-    return mps_new
+    """Randomised compression of the Hadamard product mps1 (.) mps2 (never formed)."""
+    L = len(mps1)
+    out: MPS = []
+    M = None
+    for i in range(L):
+        if M is None:
+            Z = torch.einsum('anx,cny->acnxy', mps1[0], mps2[0])
+            Z = Z.reshape(1, Z.shape[2], Z.shape[3], Z.shape[4])      # (1, d, r1', r2')
+        else:
+            S1 = torch.einsum('gac,anx->gcnx', M, mps1[i])            # (g, r2, d, r1')
+            Z = torch.einsum('gcnx,cny->gnxy', S1, mps2[i])           # (g, d, r1', r2')
+        g, d = Z.shape[0], Z.shape[1]
+        Zm = Z.reshape(g * d, -1)
+        if i == L - 1:
+            out.append(Zm.reshape(g, d, 1))
+            break
+        Q, _ = torch.linalg.qr(Zm @ envs[i + 1])
+        out.append(Q.reshape(g, d, Q.shape[1]))
+        M = (Q.mH @ Zm).reshape(Q.shape[1], Z.shape[2], Z.shape[3])
+    return out
 
 
-def rand_Hadamard_prod(mps1: MPS, mps2: MPS, bond_final: int) -> MPS:
-    """Compressed Hadamard product via randomised sketching."""
-    dim = len(mps1)
-    mps_rand = rand_mps(dim, 2, bond_final, 1.0)
+def rand_Hadamard_prod(mps1: MPS, mps2: MPS, bond_final: int, oversample: int = 8,
+                       eps: Optional[float] = None, generator=None) -> MPS:
+    """Compressed Hadamard (element-wise) product mps1 (.) mps2 with known final bond.
+
+    Sketch with bond ell = bond_final + oversample (randomize-then-orthogonalize), then
+    a deterministic SVD rounding of the sketch: to bond_final, or to relative tolerance
+    *eps* if given.  oversample=0 and eps=None return the raw sketch (bond bond_final).
+    Real or complex cores, any physical dimensions.
+    Cost O(L d r^3 ell + L ell^3) instead of O(L d r^6) for mps_prod + mps_compres.
+    """
+    dtype = torch.promote_types(mps1[0].dtype, mps2[0].dtype)
+    mps1 = [T.to(dtype) for T in mps1]
+    mps2 = [T.to(dtype) for T in mps2]
+    ell = bond_final + oversample
+    mps_rand = rand_sketch_mps([T.shape[1] for T in mps1], ell, dtype, generator)
     envs = envs_Hprod(mps1, mps2, mps_rand)
-    return compression_prod_randomized(mps1, mps2, envs)
+    res = compression_prod_randomized(mps1, mps2, envs)
+    if eps is not None:
+        return mps_compres(res, eps)
+    if oversample > 0:
+        return mps_compres(res, bond_final, 'bond')
+    return res
