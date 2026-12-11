@@ -19,11 +19,11 @@ from .core import (
     # canonical forms
     left_canonical, right_canonical, mixed_canonical, spread_the_norm,
     # compression
-    mps_compres, mpo_compres, svd_matrix_eps, svd_matrix_bond, eps_rank,
+    mps_compres, mpo_compres, svd, qr, svd_matrix_eps, svd_matrix_bond, eps_rank,
     # inner products / norms
     mps_mps, logZ,
     # arithmetic
-    mps_sum, mps_prod, mpo_sum, mpo_mpo, mpo_mps, mpo_T, diag_mpo,
+    mps_sum, mps_scale, mps_prod, mpo_sum, mpo_mpo, mpo_mps, mpo_T, diag_mpo,
     # construction
     rand_mps, zero_mps, shift_mpo, toeplitz_mpo,
     # finite-difference stencils

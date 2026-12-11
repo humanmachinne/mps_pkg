@@ -3,6 +3,8 @@ Core MPS / MPO operations: canonicalisation, contraction, compression,
 arithmetic, sampling, Toeplitz MPO construction, and finite-difference stencils.
 """
 
+import math
+
 import torch
 import numpy as np
 from typing import List, Tuple, Dict, Optional
@@ -81,17 +83,109 @@ def eps_rank(S: Tensor, eps: float) -> int:
     return max(int((tail > (eps ** 2) * tail[0]).sum()), 1)
 
 
+def svd(T: Tensor):
+    """Thin SVD  T = U diag(S) Vh  that does not give up when LAPACK does.
+
+    torch.linalg.svd uses the divide-and-conquer driver (gesdd) on CPU, which sometimes
+    reports "failed to converge" on matrices that are valid but badly scaled: subnormal
+    entries (|x| < 2.2e-308, e.g. decayed spectral tails, products of tiny sketch
+    factors), a huge dynamic range, or many (near-)zero singular values (rank-deficient
+    sketches).  The fast path is unchanged; only on failure:
+      1. rescale to max|T| = 1 and flush entries below the smallest normal number to 0
+         (< 1e-308 relative: no change at double precision), retry gesdd;
+      2. QR-precondition: T = Q R (on the taller side), SVD of the small triangular R;
+      3. QR-iteration SVD (gesvd): torch driver on CUDA, scipy on CPU (if installed);
+      4. last resort: add a seeded perturbation of relative size 1e-15 ||T||_F (below the
+         rounding error of any truncation) and retry.
+    A matrix with nan/inf entries raises ValueError: it has no SVD, the bug is upstream."""
+    try:
+        return torch.linalg.svd(T, full_matrices=False)
+    except torch.linalg.LinAlgError as err:
+        first = err
+    return _svd_fallback(T, first)
+
+
+def _svd_fallback(T: Tensor, first: Exception):
+    if not bool(torch.isfinite(T).all()):
+        raise ValueError(f'SVD of a {tuple(T.shape)} matrix with nan/inf entries: '
+                         'the input was already broken before the SVD') from first
+    m, n = T.shape
+    k = min(m, n)
+    rdtype = T.real.dtype if T.is_complex() else T.dtype
+    scale = T.abs().max()
+    if scale == 0:                                   # zero matrix: S = 0, any orthonormal U, Vh
+        eye = torch.eye(max(m, n), dtype=T.dtype, device=T.device)
+        return eye[:m, :k], torch.zeros(k, dtype=rdtype, device=T.device), eye[:k, :n]
+    X = T / scale
+    X = torch.where(X.abs() < torch.finfo(rdtype).tiny, torch.zeros_like(X), X)
+
+    def scaled(U, S, Vh):
+        return U, S * scale, Vh
+
+    try:                                             # 1. rescaled, subnormals flushed
+        return scaled(*torch.linalg.svd(X, full_matrices=False))
+    except torch.linalg.LinAlgError:
+        pass
+    try:                                             # 2. QR-preconditioned
+        if m >= n:
+            Q, R = torch.linalg.qr(X)
+            Ur, S, Vh = torch.linalg.svd(R, full_matrices=False)
+            return scaled(Q @ Ur, S, Vh)
+        Q, R = torch.linalg.qr(X.mH)                 # X = R^H Q^H
+        Ur, S, Vh = torch.linalg.svd(R.mH, full_matrices=False)
+        return scaled(Ur, S, Vh @ Q.mH)
+    except torch.linalg.LinAlgError:
+        pass
+    try:                                             # 3. gesvd (QR iteration)
+        if X.is_cuda:
+            return scaled(*torch.linalg.svd(X, full_matrices=False, driver='gesvd'))
+        import scipy.linalg
+        U, S, Vh = scipy.linalg.svd(X.detach().numpy(), full_matrices=False,
+                                    lapack_driver='gesvd', check_finite=False)
+        return scaled(torch.from_numpy(U).to(T.dtype), torch.from_numpy(S).to(rdtype),
+                      torch.from_numpy(Vh).to(T.dtype))
+    except (ImportError, torch.linalg.LinAlgError, np.linalg.LinAlgError, ValueError):
+        pass
+    g = torch.Generator(device=X.device).manual_seed(0)   # 4. tiny deterministic perturbation
+    P = torch.randn(X.shape, generator=g, dtype=rdtype, device=X.device).to(X.dtype)
+    X = X + P * (1e-15 * torch.linalg.norm(X) / torch.linalg.norm(P))
+    try:
+        return scaled(*torch.linalg.svd(X, full_matrices=False))
+    except torch.linalg.LinAlgError:
+        raise first
+
+
+def qr(T: Tensor):
+    """Reduced QR  T = Q R  (Q with orthonormal columns) that does not return nan.
+
+    Householder QR (geqrf) can turn a finite matrix into nan when some of its directions
+    are near the bottom of the double range relative to the others (seen at ~1e-250:
+    a cancellation such as D (.) (u * u) with D(0) = 0 and u almost constant, canonicalised
+    core by core).  The fast path is unchanged; if its output is not finite, the SVD
+    T = U S Vh (with svd's own fallbacks) gives Q = U and R = S Vh instead: same shapes,
+    same product, Q orthonormal, but R is not triangular (every caller here uses R only
+    as a gauge).  A matrix with nan/inf entries raises ValueError, as in svd."""
+    Q, R = torch.linalg.qr(T)
+    if bool(torch.isfinite(Q).all()) and bool(torch.isfinite(R).all()):
+        return Q, R
+    if not bool(torch.isfinite(T).all()):
+        raise ValueError(f'QR of a {tuple(T.shape)} matrix with nan/inf entries: '
+                         'the input was already broken before the QR')
+    U, S, Vh = svd(T)
+    return U, S.to(Vh.dtype).reshape(-1, 1) * Vh
+
+
 def svd_matrix_eps(T: Tensor, eps: float):
     """Truncated SVD with relative Frobenius tolerance:
     keeps the smallest rank k such that ||T - U S Vh||_F <= eps * ||T||_F."""
-    U, S, Vh = torch.linalg.svd(T, full_matrices=False)
+    U, S, Vh = svd(T)
     bond = eps_rank(S, eps)
     return U[:, :bond], S[:bond], Vh[:bond]
 
 
 def svd_matrix_bond(T: Tensor, bond: int):
     """Truncated SVD keeping at most *bond* singular values."""
-    U, S, Vh = torch.linalg.svd(T, full_matrices=False)
+    U, S, Vh = svd(T)
     return U[:, :bond], S[:bond], Vh[:bond]
 
 
@@ -103,9 +197,7 @@ def psi2mps(psi_vec: Tensor, phys_dims: Tensor, bond_max: int) -> MPS:
     """Decompose a state vector into an MPS via sequential SVDs."""
     mps: MPS = []
     dim = len(phys_dims)
-    U, S, Vh = torch.linalg.svd(
-        psi_vec.reshape(phys_dims[0], phys_dims[1:].prod()), full_matrices=False
-    )
+    U, S, Vh = svd(psi_vec.reshape(phys_dims[0], phys_dims[1:].prod()))
     U = U[:, :bond_max]
     S = S[:bond_max]
     Vh = Vh[:bond_max]
@@ -114,10 +206,7 @@ def psi2mps(psi_vec: Tensor, phys_dims: Tensor, bond_max: int) -> MPS:
     bond_cur = S.shape[0]
 
     for i in range(1, dim - 1):
-        U, S, Vh = torch.linalg.svd(
-            psi_cur.reshape(bond_cur * phys_dims[i], phys_dims[i + 1 :].prod()),
-            full_matrices=False,
-        )
+        U, S, Vh = svd(psi_cur.reshape(bond_cur * phys_dims[i], phys_dims[i + 1 :].prod()))
         U = U[:, :bond_max]
         S = S[:bond_max]
         Vh = Vh[:bond_max]
@@ -142,17 +231,32 @@ def unfold_mps(mps: MPS) -> Tensor:
     return vec.flatten()
 
 
+def _normalized(T: Tensor) -> Tuple[Tensor, Tensor]:
+    """(T / ||T||, log ||T||) for the log-stable sweeps.  A zero T stays zero with log -inf
+    (dividing gave nan): the contraction it belongs to is exactly zero."""
+    norm = torch.linalg.norm(T)
+    return (T / norm if norm != 0 else T), torch.log(norm)
+
+
+def _zero_canonical(mps: MPS) -> Tuple[MPS, Tensor]:
+    """Canonical form of the zero vector: exp(-inf) times a product state.  The cores are
+    unit vectors e_0 of bond 1, so they are left- and right-orthonormal at once and every
+    later SVD of them is well defined."""
+    cores = []
+    for T in mps:
+        Z = torch.zeros(1, T.shape[1], 1, dtype=T.dtype, device=T.device)
+        Z[0, 0, 0] = 1
+        cores.append(Z)
+    rdtype = mps[0].real.dtype if mps[0].is_complex() else mps[0].dtype
+    return cores, torch.full((), -math.inf, dtype=rdtype, device=mps[0].device)
+
+
 def query_mps(mps: MPS, bitstrings: Tensor) -> Tensor:
     """Evaluate an MPS on a batch of bitstrings (log-stable)."""
-    T = mps[0][:, bitstrings[0], :]
-    norm = torch.linalg.norm(T)
-    T = T / norm
-    log_norm = torch.log(norm)
+    T, log_norm = _normalized(mps[0][:, bitstrings[0], :])
     for i in range(1, len(mps)):
-        T = torch.einsum('inj,jnk->ink', T, mps[i][:, bitstrings[i], :])
-        norm = torch.linalg.norm(T)
-        T = T / norm
-        log_norm += torch.log(norm)
+        T, ln = _normalized(torch.einsum('inj,jnk->ink', T, mps[i][:, bitstrings[i], :]))
+        log_norm = log_norm + ln
     T = T.flatten() * torch.exp(log_norm)
     return T
 
@@ -162,21 +266,26 @@ def query_mps(mps: MPS, bitstrings: Tensor) -> Tensor:
 # ---------------------------------------------------------------------------
 
 def left_canonical(mps: MPS) -> Tuple[MPS, Tensor]:
-    """Left-canonicalise an MPS.  Returns (mps_canonical, log_norm)."""
+    """Left-canonicalise an MPS.  Returns (mps_canonical, log_norm).
+    A zero MPS gives log_norm = -inf and unit-vector cores of bond 1."""
     mps_canonical: MPS = []
     T = torch.clone(mps[0])
     norm = torch.linalg.norm(T)
+    if norm == 0:
+        return _zero_canonical(mps)
     log_norm = torch.log(norm)
     T = T / norm
     for i in range(len(mps)):
         sh = T.shape
         T = T.reshape(sh[0] * sh[1], sh[2])
-        Q, R = torch.linalg.qr(T)
+        Q, R = qr(T)
         Q = Q.reshape(sh[0], sh[1], Q.shape[1])
         mps_canonical.append(Q)
         if i != len(mps) - 1:
             T = torch.einsum('kl,lqi->kqi', R, torch.clone(mps[i + 1]))
             norm = torch.linalg.norm(T)
+            if norm == 0:                        # the whole vector is zero
+                return _zero_canonical(mps)
             T = T / norm
             log_norm = log_norm + torch.log(norm)
     mps_canonical[-1] = mps_canonical[-1] * torch.sgn(R.flatten())
@@ -184,22 +293,27 @@ def left_canonical(mps: MPS) -> Tuple[MPS, Tensor]:
 
 
 def right_canonical(mps: MPS) -> Tuple[MPS, Tensor]:
-    """Right-canonicalise an MPS.  Returns (mps_canonical, log_norm)."""
+    """Right-canonicalise an MPS.  Returns (mps_canonical, log_norm).
+    A zero MPS gives log_norm = -inf and unit-vector cores of bond 1."""
     mps_canonical: MPS = []
     T = torch.clone(mps[len(mps) - 1])
     norm = torch.linalg.norm(T)
+    if norm == 0:
+        return _zero_canonical(mps)
     log_norm = torch.log(norm)
     T = T / norm
     for i in range(len(mps) - 1, -1, -1):
         sh = T.shape
         T = T.reshape(sh[0], sh[1] * sh[2]).permute(1, 0)
-        Q, R = torch.linalg.qr(T)
+        Q, R = qr(T)
         Q = Q.permute(1, 0)
         Q = Q.reshape(Q.shape[0], sh[1], sh[2])
         mps_canonical.insert(0, Q)
         if i != 0:
             T = torch.einsum('iql,kl->iqk', torch.clone(mps[i - 1]), R)
             norm = torch.linalg.norm(T)
+            if norm == 0:                        # the whole vector is zero
+                return _zero_canonical(mps)
             T = T / norm
             log_norm = log_norm + torch.log(norm)
     mps_canonical[0] = mps_canonical[0] * torch.sgn(R.flatten())
@@ -213,7 +327,7 @@ def mixed_canonical(mps: MPS, site: int, bond: int):
     for i in range(site):
         sh = T.shape
         T = T.reshape(sh[0] * sh[1], sh[2])
-        Q, R = torch.linalg.qr(T)
+        Q, R = qr(T)
         Q = Q.reshape(sh[0], sh[1], Q.shape[1])
         U.append(Q)
         T = torch.einsum('kl,lqi->kqi', R, torch.clone(mps[i + 1]))
@@ -224,7 +338,7 @@ def mixed_canonical(mps: MPS, site: int, bond: int):
     for i in range(len(mps) - 1, site - 1, -1):
         sh = T.shape
         T = T.reshape(sh[0], sh[1] * sh[2]).permute(1, 0)
-        Q, R = torch.linalg.qr(T)
+        Q, R = qr(T)
         Q = Q.permute(1, 0)
         Q = Q.reshape(Q.shape[0], sh[1], sh[2])
         V.insert(0, Q)
@@ -237,10 +351,49 @@ def mixed_canonical(mps: MPS, site: int, bond: int):
     return U, V, Ssite
 
 
-def spread_the_norm(mps: MPS, log_norm: Tensor) -> MPS:
-    """Distribute a log-norm evenly across all cores."""
-    norm = torch.exp(log_norm / len(mps))
-    return [T * norm for T in mps]
+def spread_the_norm(mps: MPS, log_norm) -> MPS:
+    """Multiply by exp(log_norm), spread evenly: every core gets exp(log_norm / n).
+    Use it for factors given by their logarithm (they may not exist as a float, e.g. e^-1000);
+    use mps_scale for a plain number (exact)."""
+    norm = torch.exp(torch.as_tensor(log_norm, dtype=torch.float64) / len(mps))
+    return [T * norm.to(T.real.dtype if T.is_complex() else T.dtype) for T in mps]
+
+
+def _ldexp(c, k: int):
+    """c * 2**k without rounding (python numbers or tensors)."""
+    if isinstance(c, Tensor):
+        return torch.ldexp(c, torch.tensor(k, device=c.device))
+    if isinstance(c, complex):
+        return complex(math.ldexp(c.real, k), math.ldexp(c.imag, k))
+    return math.ldexp(c, k)
+
+
+def mps_scale(mps: MPS, c) -> MPS:
+    """c * mps with |c| spread evenly over the cores (works for MPO core lists too).
+
+    Putting c on one core leaves a factor like 1e-300 or 1e+300 in a single core: entries
+    under/overflow, and the unbalanced cores make later products, contractions and SVDs
+    lose precision.  Here c = c0 * 2**e with |c0| in [0.5, 1) (frexp); the first core takes
+    c0 and 2**e is split into integer powers of two e_1 + ... + e_n = e with |e_i - e/n| < 1,
+    one per core.  Multiplying by a power of two is exact in floating point, so the result
+    has the same single rounding as c * T_0 (exact constants stay exact) and every core
+    carries at most a factor 2**ceil(e/n).
+    c = 1 returns the cores unchanged; c = 0 gives a zero first core; nan/inf go to the
+    first core.  c may be a python number or a one-element tensor (autograd is kept)."""
+    n = len(mps)
+    if not isinstance(c, Tensor) and c == 1:
+        return list(mps)
+    dtype = torch.result_type(mps[0], c)                  # e.g. real cores, complex c: all complex
+    mps = [T if T.dtype == dtype else T.to(dtype) for T in mps]
+    mag = float(c.detach().abs()) if isinstance(c, Tensor) else abs(c)
+    if mag == 0 or not math.isfinite(mag) or n == 1:
+        return [mps[0] * c] + list(mps[1:])
+    e = math.frexp(mag)[1]
+    q, r = divmod(e, n)                                   # e = q n + r, 0 <= r < n
+    exps = [q + 1 if i >= n - r else q for i in range(n)]
+    out = [mps[0] * _ldexp(c, exps[0] - e)]               # c0 * 2**e_1, one rounding
+    out += [T * math.ldexp(1.0, k) if k else T for T, k in zip(mps[1:], exps[1:])]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +408,7 @@ def mps_compres(mps: MPS, trunc_par, method: str = 'eps') -> MPS:
                    Each of the L-1 bonds is truncated with trunc_par / sqrt(L-1)
                    (Oseledets, SISC 2011, Thm. 2.2; exact because the sweep is in canonical form).
     method='bond': trunc_par is the maximal bond dimension.
+    A zero MPS gives zero cores of bond 1.
     """
     if method == 'eps':
         eps_bond = trunc_par / max(len(mps) - 1, 1) ** 0.5
@@ -286,30 +440,20 @@ def mps_compres(mps: MPS, trunc_par, method: str = 'eps') -> MPS:
 
 def mps_mps(mps1: MPS, mps2: MPS) -> Tensor:
     """Inner product ⟨mps1 | mps2⟩ (log-stable)."""
-    T = torch.einsum('nj,nl->jl', mps1[0][0], mps2[0][0])
-    norm = torch.linalg.norm(T)
-    T = T / norm
-    log_norm = torch.log(norm)
+    T, log_norm = _normalized(torch.einsum('nj,nl->jl', mps1[0][0], mps2[0][0]))
     for i in range(1, len(mps1)):
-        T = torch.einsum('jl,jnk,lnp->kp', T, mps1[i], mps2[i])
-        norm = torch.linalg.norm(T)
-        T = T / norm
-        log_norm = log_norm + torch.log(norm)
+        T, ln = _normalized(torch.einsum('jl,jnk,lnp->kp', T, mps1[i], mps2[i]))
+        log_norm = log_norm + ln
     res = torch.exp(log_norm) * torch.sgn(T)
     return res.flatten()
 
 
 def logZ(mps: MPS) -> Tensor:
-    """Log of the squared norm ⟨mps|mps⟩ (log-stable)."""
-    T = torch.einsum('nj,nl->jl', torch.conj(mps[0][0]), mps[0][0])
-    norm = torch.linalg.norm(T)
-    T = T / norm
-    log_norm = torch.log(norm)
+    """Log of the squared norm ⟨mps|mps⟩ (log-stable); -inf for a zero MPS."""
+    T, log_norm = _normalized(torch.einsum('nj,nl->jl', torch.conj(mps[0][0]), mps[0][0]))
     for i in range(1, len(mps)):
-        T = torch.einsum('jl,jnk,lnp->kp', T, torch.conj(mps[i]), mps[i])
-        norm = torch.linalg.norm(T)
-        T = T / norm
-        log_norm = log_norm + torch.log(norm)
+        T, ln = _normalized(torch.einsum('jl,jnk,lnp->kp', T, torch.conj(mps[i]), mps[i]))
+        log_norm = log_norm + ln
     return log_norm
 
 
@@ -318,12 +462,13 @@ def logZ(mps: MPS) -> Tensor:
 # ---------------------------------------------------------------------------
 
 def mps_sum(mps1: MPS, mps2: MPS, c1: float = 1.0, c2: float = 1.0) -> MPS:
-    """Direct-sum of two MPS:  c1·|mps1⟩ + c2·|mps2⟩."""
+    """Direct-sum of two MPS:  c1·|mps1⟩ + c2·|mps2⟩  (c1, c2 spread over the cores, mps_scale)."""
+    mps1, mps2 = mps_scale(mps1, c1), mps_scale(mps2, c2)
     dtype = torch.Tensor.type(mps1[0])
     sh1, sh2 = mps1[0].shape, mps2[0].shape
     T = torch.zeros((1, sh1[1], sh1[2] + sh2[2])).type(dtype)
-    T[:, :, :sh1[2]] = mps1[0] * c1
-    T[:, :, sh1[2]:] = mps2[0] * c2
+    T[:, :, :sh1[2]] = mps1[0]
+    T[:, :, sh1[2]:] = mps2[0]
     mps = [T]
     for i in range(1, len(mps1) - 1):
         sh1, sh2 = mps1[i].shape, mps2[i].shape
@@ -513,7 +658,7 @@ def toeplitz_mpo(dim: int, coefs: dict, periodic: bool = False) -> MPO:
     mpo = [torch.zeros((1, 2, 2, 1)) for _ in range(dim)]
     for shift, c in coefs.items():
         mpo_cur = shift_mpo(dim, shift, periodic=periodic)
-        mpo_cur[0] = mpo_cur[0] * c
+        mpo_cur = mps_scale(mpo_cur, c)        # e.g. 1/h**2 = 2**40: spread over the cores
         mpo = mpo_sum(mpo, mpo_cur)
         mpo = mps2mpo(mps_compres(mpo2mps(mpo), 1e-10))
     return mpo
@@ -652,7 +797,7 @@ def envs_Hprod(mps1: MPS, mps2: MPS, mps_rand: MPS) -> Dict[int, Tensor]:
         T1 = torch.einsum('anx,xyf->anyf', mps1[i], Wi)               # (r1, d, r2', ell')
         T2 = torch.einsum('cny,anyf->acnf', mps2[i], T1)              # (r1, r2, d, ell')
         Wi = torch.einsum('acnf,enf->ace', T2, torch.conj(mps_rand[i]))
-        Wi = Wi / torch.linalg.norm(Wi)
+        Wi, _ = _normalized(Wi)                                       # zero product: stays zero
         W[i] = Wi.reshape(Wi.shape[0] * Wi.shape[1], Wi.shape[2])
     return W
 
@@ -665,7 +810,7 @@ def compression_randomized(mps: MPS, envs: Dict[int, Tensor]) -> MPS:
     for i in range(len(mps) - 1):
         g, d = T.shape[0], T.shape[1]
         Z = T.reshape(g * d, T.shape[2])
-        Q, _ = torch.linalg.qr(Z @ envs[i + 1])
+        Q, _ = qr(Z @ envs[i + 1])
         out.append(Q.reshape(g, d, Q.shape[1]))
         T = torch.einsum('gr,rnk->gnk', Q.mH @ Z, mps[i + 1])
     out.append(T)
@@ -691,7 +836,7 @@ def compression_prod_randomized(
         if i == L - 1:
             out.append(Zm.reshape(g, d, 1))
             break
-        Q, _ = torch.linalg.qr(Zm @ envs[i + 1])
+        Q, _ = qr(Zm @ envs[i + 1])
         out.append(Q.reshape(g, d, Q.shape[1]))
         M = (Q.mH @ Zm).reshape(Q.shape[1], Z.shape[2], Z.shape[3])
     return out
